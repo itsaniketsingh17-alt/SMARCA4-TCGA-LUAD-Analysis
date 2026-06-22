@@ -1,0 +1,156 @@
+================================================================================
+PROJECT METADATA
+Multi-Omics Analysis of SMARCA4 Mutations in Lung Adenocarcinoma Using TCGA Data
+================================================================================
+
+PROJECT IDENTITY
+----------------
+Project Title : Multi-Omics Analysis of SMARCA4 Mutations in Lung Adenocarcinoma
+                Using TCGA Data
+Gene of Interest : SMARCA4 (BRG1) — catalytic ATPase subunit of the SWI/SNF
+                   chromatin remodeling complex
+Cancer Type   : Lung Adenocarcinoma (LUAD)
+Cohort        : TCGA-LUAD (The Cancer Genome Atlas)
+Study Type    : Integrative multi-omics, in-silico, computational characterization
+Omics Layers  : Somatic genomics + RNA-seq transcriptomics + Clinical outcomes
+Analysis Date : June 2026
+
+
+DATASET DETAILS
+---------------
+
+1. TCGA-LUAD STAR RNA-seq Count Files
+   Source      : NCI Genomic Data Commons (GDC Portal)
+   Project ID  : TCGA-LUAD
+   Data Type   : RNA-seq raw read counts (unstranded; STAR aligner)
+   Genome Build: GRCh38 (hg38)
+   File Format : TSV (per-sample; one file per patient)
+   Manifest    : gdc_manifest_2026-03-18_124747.txt (618 file entries)
+   Notes       : Each file is a UUID-labelled directory containing a .tsv count
+                 file. Merged using data.table::fread() + Reduce(merge).
+
+2. TCGA-LUAD MuTect2 MAF
+   Source      : NCI Genomic Data Commons (GDC Portal)
+   File Name   : TCGA.LUAD.mutect2.maf.gz
+   Data Type   : Somatic variant calls (MuTect2 caller, ensemble masked)
+   Genome Build: GRCh37 (hg19)
+   Purpose     : SMARCA4-specific LUAD mutation filtering and cohort stratification
+
+3. MC3 PanCancer Atlas Mutation Dataset
+   Source      : TCGA PanCancer Atlas (Ellrott et al., Cell Systems, 2018)
+   File Name   : mc3.v0.2.8.PUBLIC.maf.gz
+   Data Type   : Multi-caller somatic mutation compendium (7 callers)
+   Scope       : 10,295 samples across 33 cancer types
+   Total Variant Calls : 224,085 across 514 LUAD samples
+   Purpose     : Pan-cancer mutation frequency reference and hotspot analysis
+
+4. TCGA-LUAD Clinical Data
+   Source      : GDC BCR Biotab clinical supplement
+   File Name   : nationwidechildrens.org_clinical_patient_luad.txt
+   Data Type   : Patient clinical and survival metadata
+   Purpose     : Kaplan-Meier overall survival analysis
+
+5. GDC Sample Sheet
+   File Name   : gdc_sample_sheet.tsv
+   Data Type   : UUID-to-TCGA barcode mapping table
+   Purpose     : Standardizing expression column names (UUID → TCGA barcode)
+
+
+SAMPLE COUNTS
+-------------
+Total RNA-seq samples              : 540
+Total transcriptomic features      : 60,664 (genes + non-coding features)
+SMARCA4-mutated patients (matched) : 50
+Wild-type controls (matched)       : 490
+Cohort for survival analysis       : 497 (matched clinical-genomic)
+  - SMARCA4-mutated (survival)     : 46
+  - Wild-type (survival)           : 451
+
+MUTATION FREQUENCY
+------------------
+SMARCA4 mutation frequency (LUAD)  : 9.26% (50 / 540)
+
+
+PRIMARY HOTSPOT DETAILS
+-----------------------
+Genomic coordinate  : chr19:11143993 (GRCh37)
+Nucleotide change   : c.3574C>T (Transition: pyrimidine → pyrimidine)
+Protein change      : p.R1192C (Arginine → Cysteine)
+Exon location       : Exon 27 of 36
+Canonical transcript: ENST00000429416
+Protein domain      : Helicase C-terminal / SNF2 ATPase domain (PF00271, SM00490)
+Recurrence in LUAD  : 9 / 50 mutated patients (18%)
+PolyPhen-2 score    : 1.000 — Probably Damaging
+SIFT score          : 0.00 — Deleterious
+
+
+DIFFERENTIAL EXPRESSION RESULTS (DESeq2)
+-----------------------------------------
+Total genes tested (after pre-filter, NA removal) : [determined at runtime]
+Genes passing pre-filter (≥10 counts total)        : [determined at runtime]
+DEGs at padj < 0.05                                : 9,567
+DEGs at padj < 0.05 AND |log₂FC| > 1.0            : 4,067
+DEGs at padj < 0.05 AND |log₂FC| > 1.5            : 2,049
+DESeq2 design formula                              : ~ condition
+Comparison                                         : Mutated vs. Wildtype
+FDR method                                         : Benjamini-Hochberg
+PCA variance explained (PC1 / PC2)                : 11% / 10%
+
+
+SURVIVAL ANALYSIS SUMMARY
+--------------------------
+Survival cohort                    : 497 matched patients
+Log-rank test statistic (χ²)       : 0.70
+Log-rank p-value                   : 0.40
+Median OS — SMARCA4-mutated        : 1,043 days (95% CI: 777–NA)
+Median OS — Wild-type              : 1,357 days (95% CI: 1,171–1,725)
+Interpretation                     : SMARCA4 mutation status is not an
+                                     independent prognostic factor for OS in
+                                     this TCGA-LUAD cohort.
+
+
+KEY ENRICHMENT RESULTS
+-----------------------
+Top KEGG pathway                   : Neuroactive ligand-receptor interaction
+                                     (hsa04080); 39 genes; FE = 3.7×;
+                                     padj = 3.83 × 10⁻¹⁰ (ClusterProfiler)
+Major biological themes            :
+  1. Neuroendocrine lineage plasticity (ASCL1, NEUROD1, neuroactive GPCRs)
+  2. Proteolytic ECM remodeling
+  3. Innate immune and mucosal dysregulation
+  4. Cytochrome P450-mediated xenobiotic metabolism
+
+
+SOFTWARE AND VERSIONS
+---------------------
+Language            : R (version not pinned in scripts; recommend ≥ 4.3.0)
+DESeq2              : Bioconductor (Love, Huber & Anders, Genome Biology 2014)
+data.table          : CRAN
+maftools            : Bioconductor
+clusterProfiler     : Bioconductor (Yu et al., OMICS 2012)
+enrichplot          : Bioconductor
+org.Hs.eg.db        : Bioconductor
+AnnotationDbi       : Bioconductor
+survival            : CRAN
+survminer           : CRAN
+biomaRt             : Bioconductor
+circlize            : CRAN
+pheatmap            : CRAN
+ggplot2             : CRAN
+knitr / rmarkdown   : CRAN
+DAVID               : https://david.ncifcrf.gov/ (online tool; accessed 2025–2026)
+Reference genome    : hg38 (GRCh38) for RNA-seq; GRCh37 for mutation coordinates
+
+
+NOTES
+-----
+- The GDC manifest file (gdc_manifest_2026-03-18_124747.txt) contains 618
+  entries corresponding to per-sample MAF files downloaded for mutation analysis.
+- Expression data were downloaded separately using gdc-client with project-level
+  manifests for RNA-seq STAR count files.
+- All downloaded files should be stored locally and paths updated in Section 2.1
+  of the R Markdown script before re-running the pipeline.
+
+================================================================================
+END OF METADATA
+================================================================================

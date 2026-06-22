@@ -1,0 +1,1612 @@
+**APPENDICES**  
+---  
+title: "SMARCA4 Mutation and Transcriptomic Analysis in TCGA-LUAD"  
+author: "Aniket"  
+date: "`r Sys.Date()`"  
+---  
+   
+```{r setup, include=FALSE}  
+knitr::opts_chunk$set(  
+  echo    = TRUE,  
+  warning = FALSE,  
+  message = FALSE,  
+  fig.width  = 8,  
+  fig.height = 6  
+)  
+```  
+   
+---  
+   
+# 1. Environment Setup  
+   
+## 1.1 Load Required Packages  
+   
+```{r load-packages}  
+library(DESeq2)  
+library(ggplot2)  
+library(data.table)  
+library(pheatmap)  
+library(clusterProfiler)  
+library(org.Hs.eg.db)  
+library(AnnotationDbi)  
+library(enrichplot)  
+library(survival)  
+library(survminer)  
+library(maftools)  
+library(biomaRt)  
+library(circlize)  
+   
+cat("All packages loaded successfully.\n")  
+```  
+   
+## 2.1 Bash — GDC Download (run once in terminal)  
+   
+```bash  
+# ── RNA-Seq counts (STAR)   
+gdc-client download \  
+  --manifest gdc_manifest_rnaseq.txt \  
+  --dir      ./gdc_rnaseq/ \  
+  --n-processes 8  
+   
+# Mutation data (MAF, MuTect2)   
+gdc-client download \  
+  --manifest gdc_manifest_maf.txt \  
+  --dir      ./gdc_maf/ \  
+  --n-processes 8  
+   
+# Clinical data  
+gdc-client download \  
+  --manifest gdc_manifest_clinical.txt \  
+  --dir      ./gdc_clinical/ \  
+  --n-processes 8  
+   
+# UUID ↔ TCGA-barcode mapping (download from GDC Portal cart)   
+#   Save as: gdc_sample_sheet.tsv  
+```  
+   
+---  
+   
+# 2. Data Acquisition  
+   
+## 2.1 Define File Paths  
+   
+**Note:** Modify these paths according to your local directory structure. The GDC Data Transfer Tool (`gdc-client`) should be used beforehand to download:  
+   
+- RNA-Seq STAR count files  
+- Mutation Annotation Format (MAF) file  
+- Clinical supplement (BCR Biotab)  
+- UUID-to-TCGA barcode mapping (sample sheet)  
+   
+```{r file-paths}  
+# Base directory for GDC downloads (MODIFY AS NEEDED)  
+gdc_base <- "./gdc_data/"  
+   
+# RNA-Seq STAR count files directory  
+rnaseq_dir <- file.path(gdc_base, "rnaseq")  
+   
+# Mutation MAF file  
+# Option A: GDC harmonized MAF (recommended)  
+maf_file <- file.path(gdc_base, "maf", "TCGA.LUAD.mutect2.maf.gz")  
+   
+# Option B: MC3 PanCancer Atlas (alternative)  
+# maf_file <- file.path(gdc_base, "mc3.v0.2.8.PUBLIC.maf.gz")  
+   
+# Clinical data file  
+clinical_file <- file.path(  
+  gdc_base, "clinical",  
+  "nationwidechildrens.org_clinical_patient_luad.txt"  
+)  
+   
+# GDC sample sheet (UUID to TCGA barcode mapping)  
+sample_sheet <- file.path(gdc_base, "gdc_sample_sheet.tsv")  
+   
+# Validate paths  
+stopifnot(dir.exists(rnaseq_dir))  
+stopifnot(file.exists(maf_file))  
+stopifnot(file.exists(sample_sheet))  
+   
+cat("All required files located.\n")  
+```  
+   
+---  
+   
+# 3. Mutation Analysis  
+   
+## 3.1 Load MAF File  
+   
+```{r load-maf}  
+# Load MAF; skip the version comment line present in GDC MAFs  
+maf <- fread(maf_file, skip = 1)  
+   
+cat("Total MAF records:", nrow(maf), "\n")  
+cat("Total unique samples:", length(unique(maf$Tumor_Sample_Barcode)), "\n")  
+```  
+   
+## 3.2 Filter SMARCA4 Mutations  
+   
+```{r filter-smarca4}  
+smarca4_mut <- maf[Hugo_Symbol == "SMARCA4"]  
+   
+cat("SMARCA4 mutation records:", nrow(smarca4_mut), "\n")  
+```  
+   
+## 3.3 Calculate Mutation Frequency  
+   
+```{r mutation-frequency}  
+mutated_samples <- length(unique(smarca4_mut$Tumor_Sample_Barcode))  
+total_samples   <- length(unique(maf$Tumor_Sample_Barcode))  
+mut_freq        <- round((mutated_samples / total_samples) * 100, 2)  
+   
+cat(sprintf(  
+  "SMARCA4 mutation frequency: %d / %d (%.2f%%)\n",  
+  mutated_samples, total_samples, mut_freq  
+))  
+```  
+   
+## 3.4 Mutation Type Distribution  
+   
+```{r mutation-types}  
+mut_type_table <- sort(  
+  table(smarca4_mut$Variant_Classification),  
+  decreasing = TRUE  
+)  
+   
+print(mut_type_table)  
+```  
+   
+## 3.5 Hotspot Analysis  
+   
+```{r hotspot-analysis, fig.width=8, fig.height=5}  
+# Build genomic position labels  
+smarca4_mut[, position := paste0(Chromosome, ":", Start_Position)]  
+   
+mutation_counts <- sort(table(smarca4_mut$position), decreasing = TRUE)  
+   
+# Top hotspot  
+top_mutation <- names(mutation_counts)[1]  
+top_count    <- mutation_counts[1]  
+   
+cat("Top hotspot:", top_mutation, "| count:", top_count, "\n")  
+   
+# Visualize top 10 hotspots  
+top10 <- head(mutation_counts, 10)  
+   
+barplot(  
+  top10,  
+  las       = 2,  
+  col       = "steelblue",  
+  main      = "Top 10 SMARCA4 Mutation Hotspots",  
+  ylab      = "Frequency",  
+  cex.names = 0.7  
+)  
+```  
+   
+## 3.6 Hotspot Characterization  
+   
+```{r hotspot-details}  
+# Extract hotspot position  
+hotspot_pos <- as.numeric(sub(".*:", "", top_mutation))  
+   
+# Retrieve hotspot records  
+hotspot_rows <- maf[Start_Position == hotspot_pos & Hugo_Symbol == "SMARCA4"]  
+   
+# Display key annotation fields  
+cat("\nHotspot mutation details:\n")  
+print(unique(hotspot_rows[, .(  
+  Hugo_Symbol, Chromosome, Start_Position,  
+  Reference_Allele, Tumor_Seq_Allele2,  
+  Variant_Classification, HGVSc, HGVSp_Short,  
+  DOMAINS, PolyPhen, SIFT  
+)]))  
+```  
+   
+---  
+   
+# 4. Expression Matrix Construction  
+   
+## 4.1 Discover and Merge STAR Count Files  
+   
+```{r build-count-matrix}  
+# Find all STAR count TSV files  
+files <- list.files(  
+  path       = rnaseq_dir,  
+  pattern    = "\.tsv$",  
+  recursive  = TRUE,  
+  full.names = TRUE  
+)  
+   
+cat("Count files found:", length(files), "\n")  
+   
+# Function to read a single count file  
+read_star <- function(f) {  
+  dt <- fread(f, select = c("gene_id", "unstranded"))  
+  setnames(dt, "unstranded", basename(dirname(f)))  
+  dt  
+}  
+   
+# Merge all count files efficiently using Reduce  
+count_list   <- lapply(files, read_star)  
+count_matrix <- Reduce(function(a, b) merge(a, b, by = "gene_id"), count_list)  
+   
+cat(sprintf(  
+  "Expression matrix dimensions: %d genes x %d samples\n",  
+  nrow(count_matrix), ncol(count_matrix) - 1  
+))  
+   
+# Validate completeness  
+stopifnot(sum(is.na(count_matrix)) == 0)  
+cat("No missing values detected.\n")  
+```  
+   
+## 4.2 Save Expression Matrix  
+   
+```{r save-expression}  
+fwrite(count_matrix, "expression_matrix.csv")  
+cat("Saved: expression_matrix.csv\n")  
+```  
+   
+---  
+   
+# 5. Sample Mapping: UUID to TCGA Barcode  
+   
+## 5.1 Load GDC Sample Sheet  
+   
+```{r load-mapping}  
+mapping <- fread(sample_sheet)  
+   
+# Strip version suffix from File ID if present  
+mapping[, `File ID` := gsub("\..*", "", `File ID`)]  
+```  
+   
+## 5.2 Map Expression Columns to TCGA Barcodes  
+   
+```{r uuid-to-tcga}  
+# Extract UUID column names (exclude gene_id)  
+uuid_cols <- setdiff(colnames(count_matrix), "gene_id")  
+   
+# Map UUID to TCGA Case ID  
+tcga_ids   <- mapping$`Case ID`[match(uuid_cols, mapping$`File ID`)]  
+tcga_short <- substr(tcga_ids, 1, 12)  
+   
+unmatched <- sum(is.na(tcga_ids))  
+cat("Unmapped samples:", unmatched, "\n")  
+   
+if (unmatched > 0) {  
+  warning("Some expression samples lack TCGA barcode mapping!")  
+}  
+```  
+   
+## 5.3 Classify Mutant vs Wild-Type  
+   
+```{r classify-samples}  
+# Extract 12-character patient IDs from mutation data  
+mut_samples_short <- substr(unique(smarca4_mut$Tumor_Sample_Barcode), 1, 12)  
+   
+# Assign condition  
+condition <- factor(  
+  ifelse(tcga_short %in% mut_samples_short, "Mutated", "Wildtype"),  
+  levels = c("Wildtype", "Mutated")  # Wildtype = reference level  
+)  
+   
+cat("\nGroup sizes:\n")  
+print(table(condition))  
+```  
+   
+## 5.4 Save Sample Mapping  
+   
+```{r save-mapping}  
+sample_map <- data.table(  
+  uuid       = uuid_cols,  
+  tcga_full  = tcga_ids,  
+  tcga_short = tcga_short,  
+  condition  = condition  
+)  
+   
+fwrite(sample_map, "sample_mapping.csv")  
+cat("Saved: sample_mapping.csv\n")  
+```  
+   
+---  
+   
+# 6. Exploratory SMARCA4 Expression  
+   
+## 6.1 Extract SMARCA4 Expression Values  
+   
+```{r smarca4-expression}  
+smarca4_ensg <- "ENSG00000127616"  
+smarca4_row  <- count_matrix[grep(smarca4_ensg, gene_id)]  
+   
+smarca4_counts <- as.numeric(smarca4_row[, -1])  
+   
+cat("SMARCA4 raw count summary:\n")  
+print(summary(smarca4_counts))  
+```  
+   
+## 6.2 Distribution Visualization  
+   
+```{r expression-hist, fig.width=7, fig.height=4}  
+hist(  
+  smarca4_counts,  
+  breaks = 50,  
+  main   = "SMARCA4 Raw Count Distribution (TCGA-LUAD)",  
+  xlab   = "Raw Count",  
+  col    = "skyblue",  
+  border = "white"  
+)  
+```  
+   
+## 6.3 Group-wise Comparison  
+   
+```{r expression-boxplot, fig.width=6, fig.height=4}  
+smarca4_df <- data.table(  
+  count     = smarca4_counts,  
+  condition = condition  
+)  
+   
+ggplot(smarca4_df, aes(x = condition, y = count, fill = condition)) +  
+  geom_boxplot() +  
+  scale_fill_manual(values = c("Wildtype" = "#4575b4", "Mutated" = "#d73027")) +  
+  theme_minimal(base_size = 13) +  
+  labs(  
+    title = "SMARCA4 Expression: Mutant vs Wild-Type",  
+    x     = "SMARCA4 Status",  
+    y     = "Raw Count"  
+  )  
+```  
+   
+---  
+   
+# 7. DESeq2 Differential Expression Analysis  
+   
+## 7.1 Prepare Input  
+   
+```{r prepare-deseq2}  
+# Extract integer count matrix  
+expr <- as.matrix(count_matrix[, -1])  
+rownames(expr) <- count_matrix$gene_id  
+storage.mode(expr) <- "integer"  
+   
+# Build sample metadata  
+coldata <- data.frame(  
+  row.names = colnames(expr),  
+  condition = condition  
+)  
+   
+# Validate alignment  
+stopifnot(all(rownames(coldata) == colnames(expr)))  
+cat("Count matrix and metadata aligned.\n")  
+```  
+   
+## 7.2 Construct DESeq2 Object  
+   
+```{r deseq2-object}  
+dds <- DESeqDataSetFromMatrix(  
+  countData = expr,  
+  colData   = coldata,  
+  design    = ~ condition  
+)  
+   
+# Pre-filter: remove genes with fewer than 10 counts across all samples  
+keep <- rowSums(counts(dds)) >= 10  
+dds  <- dds[keep, ]  
+   
+cat("Genes retained after pre-filtering:", nrow(dds), "\n")  
+```  
+   
+## 7.3 Run DESeq2  
+   
+```{r run-deseq2}  
+dds <- DESeq(dds)  
+```  
+   
+## 7.4 Extract Results  
+   
+```{r extract-results}  
+# Contrast: Mutated vs Wildtype  
+res <- results(  
+  dds,  
+  contrast = c("condition", "Mutated", "Wildtype"),  
+  alpha    = 0.05  
+)  
+   
+# Order by adjusted p-value  
+res <- res[order(res$padj), ]  
+   
+# Convert to data frame, removing NA entries  
+res_df <- as.data.frame(na.omit(res))  
+res_df$gene_id <- rownames(res_df)  
+   
+cat("Total tested genes (after NA removal):", nrow(res_df), "\n")  
+```  
+   
+## 7.5 DEG Filtering by Threshold  
+   
+```{r deg-filtering}  
+# Define DEG sets by increasing stringency  
+sig_genes     <- subset(res_df, padj < 0.05)  
+sig_strong    <- subset(res_df, padj < 0.05 & abs(log2FoldChange) > 1)  
+sig_stringent <- subset(res_df, padj < 0.05 & abs(log2FoldChange) > 1.5)  
+sig_extreme   <- subset(res_df, padj < 0.05 & abs(log2FoldChange) > 2)  
+   
+cat("\nDEG counts by threshold:\n")  
+cat(sprintf("  padj < 0.05:            %d\n", nrow(sig_genes)))  
+cat(sprintf("  + |log2FoldChange| > 1:  %d\n", nrow(sig_strong)))  
+cat(sprintf("  + |log2FoldChange| > 1.5:%d\n", nrow(sig_stringent)))  
+cat(sprintf("  + |log2FoldChange| > 2:  %d\n", nrow(sig_extreme)))  
+```  
+   
+## 7.6 SMARCA4 Self-Differential Expression  
+   
+```{r smarca4-deg}  
+smarca4_res <- res_df[grep(smarca4_ensg, res_df$gene_id), ]  
+   
+cat("\nSMARCA4 differential expression statistics:\n")  
+print(smarca4_res[, c("baseMean", "log2FoldChange", "pvalue", "padj")])  
+   
+# Determine rank  
+smarca4_rank <- which(rownames(res) == rownames(smarca4_res))  
+cat(sprintf(  
+  "\nSMARCA4 rank among all genes: %d / %d\n",  
+  smarca4_rank, nrow(res)  
+))  
+```  
+   
+## 7.7 Export DEG Results  
+   
+```{r export-deg}  
+fwrite(res_df, "DEG_results_SMARCA4_mutant_vs_wildtype.csv")  
+cat("Saved: DEG_results_SMARCA4_mutant_vs_wildtype.csv\n")  
+```  
+   
+---  
+   
+# 8. Visualization  
+   
+## 8.1 Variance Stabilizing Transformation  
+   
+```{r vst}  
+vsd <- vst(dds, blind = FALSE)  
+```  
+   
+## 8.2 PCA Plot  
+   
+```{r pca-plot, fig.width=7, fig.height=5}  
+pca_plot <- plotPCA(vsd, intgroup = "condition") +  
+  theme_minimal(base_size = 13) +  
+  ggtitle("PCA: SMARCA4 Mutant vs Wild-Type (TCGA-LUAD)") +  
+  scale_color_manual(values = c("Wildtype" = "#4575b4", "Mutated" = "#d73027"))  
+   
+print(pca_plot)  
+ggsave("PCA_SMARCA4.png", plot = pca_plot, width = 7, height = 5, dpi = 300)  
+```  
+   
+## 8.3 Volcano Plot  
+   
+```{r volcano-plot, fig.width=8, fig.height=6}  
+# Classify significance  
+res_df$significance <- "Not Significant"  
+res_df$significance[res_df$padj < 0.05 & res_df$log2FoldChange >  1] <- "Upregulated"  
+res_df$significance[res_df$padj < 0.05 & res_df$log2FoldChange < -1] <- "Downregulated"  
+   
+volcano <- ggplot(res_df, aes(x = log2FoldChange, y = -log10(padj), color = significance)) +  
+  geom_point(alpha = 0.5, size = 1) +  
+  scale_color_manual(values = c(  
+    "Upregulated"     = "#d73027",  
+    "Downregulated"   = "#4575b4",  
+    "Not Significant" = "grey70"  
+  )) +  
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "black") +  
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black") +  
+  theme_minimal(base_size = 13) +  
+  labs(  
+    title = "Volcano Plot: SMARCA4 Mutant vs Wild-Type",  
+    x     = expression(Log[2] ~ Fold ~ Change),  
+    y     = expression(-Log[10] ~ Adjusted ~ P-value),  
+    color = NULL  
+  )  
+   
+print(volcano)  
+ggsave("Volcano_SMARCA4.png", plot = volcano, width = 8, height = 6, dpi = 300)  
+```  
+   
+## 8.4 Heatmap: Top 50 Stringent DEGs  
+   
+```{r heatmap, fig.width=10, fig.height=12}  
+# Select top 50 by adjusted p-value from stringent set  
+n_top <- min(50, nrow(sig_stringent))  
+top50 <- sig_stringent[order(sig_stringent$padj), ][1:n_top, ]  
+   
+# Extract and scale expression values  
+mat_top50    <- assay(vsd)[top50$gene_id, ]  
+mat_scaled   <- t(scale(t(mat_top50)))  
+   
+# Column annotation  
+annotation_col <- data.frame(  
+  Condition = coldata$condition,  
+  row.names = colnames(mat_scaled)  
+)  
+   
+pheatmap(  
+  mat_scaled,  
+  annotation_col  = annotation_col,  
+  show_rownames   = TRUE,  
+  show_colnames   = FALSE,  
+  fontsize_row    = 7,  
+  cluster_rows    = TRUE,  
+  cluster_cols    = TRUE,  
+  treeheight_row  = 40,  
+  treeheight_col  = 40,  
+  border_color    = NA,  
+  color           = colorRampPalette(c("#4575b4", "white", "#d73027"))(100),  
+  main            = "Top 50 DEGs (|LFC| > 1.5, padj < 0.05)"  
+)  
+```  
+   
+## 8.5 Annotate Top 50 with Gene Symbols  
+   
+```{r annotate-top50}  
+# Convert Ensembl ID to Symbol  
+top50$Ensembl_ID <- sub("\..*", "", top50$gene_id)  
+   
+top50_symbols <- AnnotationDbi::select(  
+  org.Hs.eg.db,  
+  keys      = top50$Ensembl_ID,  
+  columns   = "SYMBOL",  
+  keytype   = "ENSEMBL"  
+)  
+   
+top50_annot <- merge(  
+  top50,  
+  top50_symbols,  
+  by.x = "Ensembl_ID",  
+  by.y = "ENSEMBL",  
+  all.x = TRUE  
+)  
+   
+# 8.5 Export  
+fwrite(  
+  top50_annot[, .(SYMBOL, Ensembl_ID, log2FoldChange, padj, baseMean)],  
+  "Top50_DEGs_annotated.csv"  
+)  
+cat("Saved: Top50_DEGs_annotated.csv\n")  
+```  
+   
+# 8.6 DESeq2 Results Extraction  
+   
+```{r}  
+res <- results(dds)  
+res <- res[order(res$padj), ]  
+head(res, 10)  
+```  
+   
+# 8.7Convert Results to Data Frame  
+   
+```{r}  
+res_df <- as.data.frame(res)  
+res_df$gene_id <- rownames(res_df)  
+```  
+   
+# 8.8 Check SMARCA4 Differential Expression  
+   
+```{r}  
+smarca4_row <- res_df[  
+    grep("ENSG00000127616", res_df$gene_id),  
+]  
+   
+smarca4_row  
+```  
+   
+# 8.9 Find SMARCA4 Rank  
+   
+```{r}  
+res_ranked <- res_df[order(res_df$padj), ]  
+res_ranked$Rank <- 1:nrow(res_ranked)  
+   
+smarca4_rank <- res_ranked[  
+    grep("ENSG00000127616", res_ranked$gene_id),  
+]  
+   
+smarca4_rank  
+```  
+   
+# 8.10 Significant DEGs  
+   
+```{r}  
+sig_genes <- subset(  
+    res_df,  
+    padj < 0.05  
+)  
+   
+nrow(sig_genes)  
+```  
+   
+# 8.11 Strong DEGs (|log2FC| > 1)  
+   
+```{r}  
+sig_genes_strong <- subset(  
+    res_df,  
+    padj < 0.05 &  
+    abs(log2FoldChange) > 1  
+)  
+   
+nrow(sig_genes_strong)  
+```  
+   
+# 8.12 Strong DEGs (|log2FC| > 1.5)  
+   
+```{r}  
+sig_genes_fc15 <- subset(  
+    res_df,  
+    padj < 0.05 &  
+    abs(log2FoldChange) > 1.5  
+)  
+   
+nrow(sig_genes_fc15)  
+```  
+   
+# 8.13 Very Strong DEGs (|log2FC| > 2)  
+   
+```{r}  
+sig_genes_fc2 <- subset(  
+    res_df,  
+    padj < 0.05 &  
+    abs(log2FoldChange) > 2  
+)  
+   
+nrow(sig_genes_fc2)  
+```  
+# 8.14 Gene Symbol Conversion  
+   
+```{r}  
+sig_genes_fc15$gene_id <- rownames(sig_genes_fc15)  
+   
+sig_genes_fc15$Ensembl_ID <- sub(  
+    "\\..*",  
+    "",  
+    sig_genes_fc15$gene_id  
+)  
+   
+gene_map <- AnnotationDbi::select(  
+    org.Hs.eg.db,  
+    keys = sig_genes_fc15$Ensembl_ID,  
+    columns = c("SYMBOL"),  
+    keytype = "ENSEMBL"  
+)  
+```  
+   
+---  
+   
+# 9. Functional Enrichment Analysis  
+   
+## 9.1 Prepare Gene List  
+   
+```{r enrichment-input}  
+# Use stringent DEGs (|LFC| > 1.5, padj < 0.05)  
+deg_ensembl <- sub("\..*", "", sig_stringent$gene_id)  
+deg_ensembl <- unique(deg_ensembl)  
+   
+cat("Unique Ensembl IDs for enrichment:", length(deg_ensembl), "\n")  
+```  
+# DAVID Input File  
+   
+```{r}  
+david_genes_final <- unique(  
+    na.omit(gene_map$SYMBOL)  
+)  
+   
+write.table(  
+    david_genes_final,  
+    "DAVID_GO_Input_1201.txt",  
+    row.names = FALSE,  
+    col.names = FALSE,  
+    quote = FALSE  
+)  
+```  
+## 9.2 ID Conversion  
+   
+```{r id-conversion}  
+# Primary method: clusterProfiler bitr  
+gene_conv <- bitr(  
+  deg_ensembl,  
+  fromType = "ENSEMBL",  
+  toType   = c("ENTREZID", "SYMBOL"),  
+  OrgDb    = org.Hs.eg.db  
+)  
+   
+cat("Mapped to Entrez:", sum(!is.na(gene_conv$ENTREZID)), "\n")  
+cat("Mapped to Symbol:", sum(!is.na(gene_conv$SYMBOL)), "\n")  
+   
+# 9.3 Validation method: AnnotationDbi direct  
+gene_map <- AnnotationDbi::select(  
+  org.Hs.eg.db,  
+  keys      = deg_ensembl,  
+  columns   = "SYMBOL",  
+  keytype   = "ENSEMBL"  
+)  
+   
+david_genes <- unique(na.omit(gene_map$SYMBOL))  
+cat("DAVID-ready gene symbols:", length(david_genes), "\n")  
+   
+# 9.4 Export for DAVID  
+write.table(  
+  david_genes,  
+  "DAVID_GO_Input.txt",  
+  row.names = FALSE,  
+  col.names = FALSE,  
+  quote     = FALSE  
+)  
+```  
+   
+## 9.5 GO Enrichment (clusterProfiler)  
+   
+```{r go-enrichment}  
+# Helper function for GO analysis  
+run_enrichGO <- function(ont) {  
+  enrichGO(  
+    gene          = gene_conv$ENTREZID,  
+    OrgDb         = org.Hs.eg.db,  
+    keyType       = "ENTREZID",  
+    ont           = ont,  
+    pAdjustMethod = "BH",  
+    pvalueCutoff  = 0.05,  
+    qvalueCutoff  = 0.05,  
+    readable      = TRUE  
+  )  
+}  
+   
+# Run for all three ontologies  
+ego_bp <- run_enrichGO("BP")  
+ego_cc <- run_enrichGO("CC")  
+ego_mf <- run_enrichGO("MF")  
+   
+cat("GO BP significant terms:", nrow(as.data.frame(ego_bp)), "\n")  
+cat("GO CC significant terms:", nrow(as.data.frame(ego_cc)), "\n")  
+cat("GO MF significant terms:", nrow(as.data.frame(ego_mf)), "\n")  
+```  
+   
+## 9.6 KEGG Pathway Enrichment  
+   
+```{r kegg-enrichment}  
+ekegg <- enrichKEGG(  
+  gene         = gene_conv$ENTREZID,  
+  organism     = "hsa",  
+  pvalueCutoff = 0.05  
+)  
+   
+cat("KEGG significant pathways:", nrow(as.data.frame(ekegg)), "\n")  
+```  
+   
+## 9.7 Export Enrichment Results  
+   
+```{r export-enrichment}  
+fwrite(as.data.frame(ego_bp), "clusterProfiler_GO_BP.csv")  
+fwrite(as.data.frame(ego_cc), "clusterProfiler_GO_CC.csv")  
+fwrite(as.data.frame(ego_mf), "clusterProfiler_GO_MF.csv")  
+fwrite(as.data.frame(ekegg),  "clusterProfiler_KEGG.csv")  
+   
+cat("Enrichment results exported.\n")  
+```  
+   
+## 9.8 Visualization  
+   
+```{r enrichment-plots, fig.width=8, fig.height=10}  
+# GO Biological Process dotplot  
+dp_bp <- dotplot(ego_bp, showCategory = 15, title = "GO Biological Process") +  
+  theme_minimal(base_size = 12)  
+print(dp_bp)  
+ggsave("GO_BP_dotplot.png", plot = dp_bp, width = 8, height = 10, dpi = 300)  
+   
+# KEGG dotplot  
+dp_kegg <- dotplot(ekegg, showCategory = 15, title = "KEGG Pathways") +  
+  theme_minimal(base_size = 12)  
+print(dp_kegg)  
+ggsave("KEGG_dotplot.png", plot = dp_kegg, width = 8, height = 10, dpi = 300)  
+```  
+   
+---  
+   
+# 10. Survival Analysis  
+   
+# 10.1 Load Required Libraries  
+   
+```{r}  
+library(data.table)  
+library(survival)  
+library(survminer)  
+```  
+   
+# 10.2 Identify STAR Count Files  
+   
+```{r}  
+files <- list.files(  
+    pattern = "*.tsv$",  
+    recursive = TRUE,  
+    full.names = TRUE  
+)  
+```  
+   
+# 10.3 Merge Gene Count Files  
+   
+```{r}  
+merged_data <- fread(files[1])  
+   
+merged_data <- merged_data[, .(  
+    gene_id,  
+    unstranded  
+)]  
+   
+colnames(merged_data)[2] <- basename(dirname(files[1]))  
+   
+for(i in 2:length(files)) {  
+   
+    df <- fread(files[i])  
+   
+    df <- df[, .(  
+        gene_id,  
+        unstranded  
+    )]  
+   
+    colnames(df)[2] <- basename(dirname(files[i]))  
+   
+    merged_data <- merge(  
+        merged_data,  
+        df,  
+        by = "gene_id"  
+    )  
+   
+    if(i %% 50 == 0) {  
+        cat(  
+            "Processed:",  
+            i,  
+            "files\n"  
+        )  
+    }  
+}  
+```  
+   
+# 10.4 Save Expression Matrix  
+   
+```{r}  
+write.csv(  
+    merged_data,  
+    "expression_matrix.csv",  
+    row.names = FALSE  
+)  
+```  
+   
+#10.5 Load Expression Matrix  
+   
+```{r}  
+expr <- read.csv(  
+    "expression_matrix.csv"  
+)  
+```  
+   
+#10.6  Load Mutation Data  
+   
+## Import MAF File  
+   
+```{r}  
+maf <- fread(  
+    "your_file.maf.gz"  
+)  
+```  
+   
+#10.7 Extract SMARCA4 Mutations  
+   
+```{r}  
+smarca4_mut <- maf[  
+    maf$Hugo_Symbol == "SMARCA4",  
+]  
+```  
+   
+#10.8 Mutation Frequency Analysis  
+   
+## Calculate Mutation Frequency  
+   
+```{r}  
+length(  
+    unique(  
+        smarca4_mut$Tumor_Sample_Barcode  
+    )  
+)  
+   
+length(  
+    unique(  
+        maf$Tumor_Sample_Barcode  
+    )  
+)  
+   
+freq <- (  
+    length(  
+        unique(  
+            smarca4_mut$Tumor_Sample_Barcode  
+        )  
+    ) /  
+    length(  
+        unique(  
+            maf$Tumor_Sample_Barcode  
+        )  
+    )  
+) * 100  
+   
+freq  
+```  
+   
+#10.9 Mutation Classification Distribution  
+   
+```{r}  
+table(  
+    smarca4_mut$Variant_Classification  
+)  
+```  
+   
+#10.10 TCGA ID Mapping  
+   
+## Load Sample Sheet  
+   
+```{r}  
+mapping <- read.csv(  
+    "sample_sheet.tsv",  
+    sep = "\t"  
+)  
+```  
+   
+## Clean UUID Sample Names  
+   
+```{r}  
+clean_samples <- gsub(  
+    "X",  
+    "",  
+    samples  
+)  
+   
+clean_samples <- gsub(  
+    "\\.",  
+    "-",  
+    clean_samples  
+)  
+```  
+   
+## Convert UUID to TCGA IDs  
+   
+```{r}  
+tcga_ids <- mapping$Case.ID[  
+    match(  
+        clean_samples,  
+        mapping$File.ID  
+    )  
+]  
+```  
+   
+## Generate Short TCGA IDs  
+   
+```{r}  
+tcga_short <- substr(  
+    tcga_ids,  
+    1,  
+    12  
+)  
+```  
+   
+# 10.11 SMARCA4 Expression Analysis  
+   
+## Extract SMARCA4 Expression  
+   
+```{r}  
+smarca4 <- merged_data[  
+    grep(  
+        "ENSG00000127616",  
+        merged_data$gene_id  
+    ),  
+]  
+```  
+   
+## Expression Values  
+   
+```{r}  
+values <- as.numeric(  
+    smarca4[, 2:541]  
+)  
+```  
+   
+## Expression Summary  
+   
+```{r}  
+summary(values)  
+```  
+   
+## Expression Histogram  
+   
+```{r}  
+hist(  
+    values,  
+    breaks = 50,  
+    main = "SMARCA4 Expression",  
+    col = "skyblue"  
+)  
+```  
+   
+# 10.12 Mutation Hotspot Analysis  
+   
+## View Top Mutation Hotspots  
+   
+```{r}  
+top_mutation  
+   
+top_count  
+   
+head(  
+    mutation_counts_sorted,  
+    20  
+)  
+```  
+   
+## Extract Hotspot Position  
+   
+```{r}  
+hotspot_pos <- as.numeric(  
+    sub(  
+        ".*:",  
+        "",  
+        top_mutation  
+    )  
+)  
+```  
+   
+## Retrieve Hotspot Mutation Records  
+   
+```{r}  
+hotspot_rows <- maf[  
+    maf$Start_Position ==  
+    hotspot_pos,  
+]  
+```  
+   
+## Inspect Protein Domain Information  
+   
+```{r}  
+unique(  
+    hotspot_rows$DOMAINS  
+)  
+```  
+   
+# 11 Kaplan-Meier Survival Analysis  
+   
+## Build Mutation Group Table  
+   
+```{r}  
+group_df <- data.frame(  
+    patient = tcga_short,  
+    condition = coldata$condition  
+)  
+```  
+   
+## Remove Duplicate Patients  
+   
+```{r}  
+group_df_unique <- group_df[  
+    !duplicated(  
+        group_df$patient  
+    ),  
+]  
+```  
+   
+## Merge Clinical and Mutation Data  
+   
+```{r}  
+km_df <- merge(  
+    survival_df,  
+    group_df_unique,  
+    by = "patient"  
+)  
+```  
+   
+## Create Event Variable  
+   
+```{r}  
+km_df$event <- ifelse(  
+    km_df$status == "Dead",  
+    1,  
+    0  
+)  
+```  
+   
+## Create Survival Time  
+   
+```{r}  
+km_df$time <- ifelse(  
+    km_df$event == 1,  
+    km_df$days_to_death,  
+    km_df$days_to_last_followup  
+)  
+```  
+   
+## Remove Invalid Survival Records  
+   
+```{r}  
+km_df <- km_df[  
+    !km_df$time %in% c(  
+        "[Not Available]",  
+        "[Discrepancy]"  
+    ),  
+]  
+```  
+   
+## Convert Time to Numeric  
+   
+```{r}  
+km_df$time <- as.numeric(  
+    km_df$time  
+)  
+```  
+   
+## Create Survival Object  
+   
+```{r}  
+surv_obj <- Surv(  
+    time = km_df$time,  
+    event = km_df$event  
+)  
+```  
+   
+## Fit Kaplan-Meier Model  
+   
+```{r}  
+km_fit <- survfit(  
+    surv_obj ~ condition,  
+    data = km_df  
+)  
+```  
+   
+## Kaplan-Meier Plot  
+   
+```{r}  
+km_plot <- ggsurvplot(  
+    km_fit,  
+    data = km_df,  
+    pval = TRUE,  
+    risk.table = TRUE,  
+    conf.int = FALSE,  
+    risk.table.height = 0.25,  
+    break.time.by = 1000,  
+    xlim = c(0, 5000),  
+    legend.title = "SMARCA4 Status",  
+    legend.labs = c("Mutated", "Wildtype"),  
+    xlab = "Overall Survival Time (Days)",  
+    ylab = "Overall Survival Probability"  
+)  
+   
+km_plot  
+```  
+   
+## Log-Rank Test  
+   
+```{r}  
+survdiff(  
+    surv_obj ~ condition,  
+    data = km_df  
+)  
+```  
+   
+   
+# Step 12 : HOTSPOT FUNCTIONAL CHARACTERIZATION CRISPR sgRNA Design and   Validation  
+   
+   
+# 12.1 Purpose: Extract hotspot mutation records  
+```{r}  
+hotspot_pos <- as.numeric(  
+    sub(".*:", "", top_mutation)  
+)  
+   
+hotspot_rows <- maf[  
+    Start_Position == hotspot_pos &  
+    Hugo_Symbol == "SMARCA4"  
+]  
+```  
+   
+# 12.2 Purpose: Display hotspot details  
+```{r}  
+unique(  
+    hotspot_rows[  
+        ,  
+        c(  
+            "Hugo_Symbol",  
+            "Chromosome",  
+            "Start_Position",  
+            "HGVSc",  
+            "HGVSp_Short",  
+            "Exon_Number"  
+        )  
+    ]  
+)  
+```  
+   
+#12.3 Purpose: Examine domain annotation  
+```{r}  
+unique(  
+    hotspot_rows$DOMAINS  
+)  
+```  
+   
+# 12.4 Purpose: POLYPHEN ANALYSIS & Evaluate functional impact  
+```{r}  
+unique(  
+    hotspot_rows[  
+        ,  
+        c(  
+            "HGVSp_Short",  
+            "SIFT",  
+            "PolyPhen"  
+        )  
+    ]  
+)  
+```  
+   
+# Step 12: LUAD Mutation Landscape and Oncoprint Analysis  
+   
+## Load Required Libraries  
+   
+```{r}  
+library(data.table)  
+library(maftools)  
+```  
+   
+# Load MC3 Public MAF Dataset  
+   
+```{r}  
+maf <- fread(  
+    "mc3.v0.2.8.PUBLIC.maf.gz"  
+)  
+```  
+   
+# Extract LUAD Samples Only  
+   
+# mapping object already contains TCGA-LUAD sample information  
+   
+```{r}  
+maf_luad <- maf[  
+    substr(  
+        Tumor_Sample_Barcode,  
+        1,  
+        12  
+    ) %in% tcga_short  
+]  
+```  
+   
+# Verify LUAD MAF  
+   
+```{r}  
+dim(maf_luad)  
+   
+length(  
+    unique(  
+        maf_luad$Tumor_Sample_Barcode  
+    )  
+)  
+```  
+   
+# Create MAF Object  
+   
+```{r}  
+luad_maf <- read.maf(  
+    maf = maf_luad  
+)  
+```  
+   
+# Mutation Summary  
+   
+```{r}  
+sample_summary <- getSampleSummary(  
+    luad_maf  
+)  
+   
+gene_summary <- getGeneSummary(  
+    luad_maf  
+)  
+   
+head(gene_summary)  
+```  
+   
+# Top Mutated Genes  
+   
+   
+```{r}  
+top_genes <- gene_summary[  
+    1:20,  
+    c(  
+        "Hugo_Symbol",  
+        "MutatedSamples",  
+        "AlteredSamples"  
+    )  
+]  
+   
+top_genes  
+```  
+   
+# Mutation Landscape Plot  
+   
+```{r}  
+plotmafSummary(  
+    maf = luad_maf,  
+    rmOutlier = TRUE,  
+    addStat = "median",  
+    dashboard = TRUE,  
+    titvRaw = FALSE  
+)  
+```  
+   
+# LUAD Oncoprint  
+   
+```{r}  
+png(  
+    "LUAD_Oncoprint.png",  
+    width = 3000,  
+    height = 2200,  
+    res = 300  
+)  
+   
+oncoplot(  
+    maf = luad_maf,  
+    genes = c(  
+        "TP53",  
+        "TTN",  
+        "MUC16",  
+        "CSMD3",  
+        "RYR2",  
+        "LRP1B",  
+        "USH2A",  
+        "KRAS",  
+        "SPTA1",  
+        "FLG",  
+        "FAT3",  
+        "ZNF536",  
+        "SMARCA4"  
+    ),  
+    drawRowBar = TRUE,  
+    drawColBar = TRUE,  
+    showTumorSampleBarcodes = FALSE  
+)  
+   
+dev.off()  
+```  
+   
+   
+---  
+# Step13: "Chromosomal Distribution of Top 50 Clean DEGs"  
+   
+---  
+   
+# Load Required Packages  
+   
+```{r}  
+library(biomaRt)  
+library(circlize)  
+```  
+   
+# : Create Clean DEG Dataset  
+   
+```{r}  
+res_df$ENSEMBL <- sub(  
+  "\\..*",  
+  "",  
+  rownames(res_df)  
+)  
+   
+res_annot <- merge(  
+  res_df,  
+  gene_conversion,  
+  by = "ENSEMBL"  
+)  
+```  
+   
+#: Remove Non-Biological Features  
+   
+```{r}  
+remove_patterns <- c(  
+  "^SNORA",  
+  "^SNORD",  
+  "^SCARNA",  
+  "^RNU",  
+  "^LOC",  
+  "^LINC",  
+  "^MIR"  
+)  
+   
+res_clean <- res_annot[  
+  !is.na(res_annot$SYMBOL),  
+]  
+   
+for(pat in remove_patterns){  
+   
+  res_clean <- res_clean[  
+    !grepl(  
+      pat,  
+      res_clean$SYMBOL  
+    ),  
+  ]  
+}  
+   
+res_clean <- res_clean[  
+  !grepl(  
+    "P$",  
+    res_clean$SYMBOL  
+  ),  
+]  
+   
+res_clean <- res_clean[  
+  order(res_clean$padj),  
+]  
+   
+res_clean <- res_clean[  
+  !duplicated(  
+    res_clean$SYMBOL  
+  ),  
+]  
+```  
+   
+#Extract Top 50 Significant Biological Genes  
+   
+```{r}  
+top50_clean <- head(  
+  res_clean,  
+  50  
+)  
+```  
+   
+#Separate Upregulated and Downregulated Genes  
+   
+```{r}  
+up_deg_final <- top50_clean[  
+  top50_clean$log2FoldChange > 0,  
+]  
+   
+down_deg_final <- top50_clean[  
+  top50_clean$log2FoldChange < 0,  
+]  
+```  
+   
+# Retrieve Chromosomal Coordinates  
+   
+```{r}  
+mart <- useMart(  
+  "ensembl",  
+  dataset = "hsapiens_gene_ensembl"  
+)  
+```  
+   
+```{r}  
+up_locations <- getBM(  
+  attributes = c(  
+    "hgnc_symbol",  
+    "chromosome_name",  
+    "start_position",  
+    "end_position"  
+  ),  
+  filters = "hgnc_symbol",  
+  values = up_deg_final$SYMBOL,  
+  mart = mart  
+)  
+   
+down_locations <- getBM(  
+  attributes = c(  
+    "hgnc_symbol",  
+    "chromosome_name",  
+    "start_position",  
+    "end_position"  
+  ),  
+  filters = "hgnc_symbol",  
+  values = down_deg_final$SYMBOL,  
+  mart = mart  
+)  
+```  
+   
+# Keep Standard Human Chromosomes  
+   
+```{r}  
+valid_chr <- c(  
+  as.character(1:22),  
+  "X",  
+  "Y"  
+)  
+   
+up_locations <- up_locations[  
+  up_locations$chromosome_name %in% valid_chr,  
+]  
+   
+down_locations <- down_locations[  
+  down_locations$chromosome_name %in% valid_chr,  
+]  
+```  
+   
+# Create Circos Input Files  
+   
+```{r}  
+up_circos <- data.frame(  
+  chr = paste0(  
+    "chr",  
+    up_locations$chromosome_name  
+  ),  
+  start = up_locations$start_position,  
+  end = up_locations$end_position,  
+  gene = up_locations$hgnc_symbol  
+)  
+   
+down_circos <- data.frame(  
+  chr = paste0(  
+    "chr",  
+    down_locations$chromosome_name  
+  ),  
+  start = down_locations$start_position,  
+  end = down_locations$end_position,  
+  gene = down_locations$hgnc_symbol  
+)  
+```  
+   
+#14 Generate Upregulated DEG Chromosomal Distribution Plot  
+   
+```{r}  
+circos.clear()  
+   
+png(  
+  "Upregulated_DEG_Chromosomal_Distribution.png",  
+  width = 3000,  
+  height = 3000,  
+  res = 300  
+)  
+   
+circos.initializeWithIdeogram(  
+  species = "hg38"  
+)  
+   
+circos.genomicLabels(  
+  up_circos[  
+    ,  
+    c("chr","start","end","gene")  
+  ],  
+  labels.column = 4,  
+  side = "outside"  
+)  
+   
+title(  
+  "Chromosomal Distribution of Upregulated DEGs"  
+)  
+   
+dev.off()  
+   
+circos.clear()  
+```  
+   
+# Generate Downregulated DEG Chromosomal Distribution Plot  
+   
+```{r}  
+circos.clear()  
+   
+png(  
+  "Downregulated_DEG_Chromosomal_Distribution.png",  
+  width = 3000,  
+  height = 3000,  
+  res = 300  
+)  
+   
+circos.initializeWithIdeogram(  
+  species = "hg38"  
+)  
+   
+circos.genomicLabels(  
+  down_circos[  
+    ,  
+    c("chr","start","end","gene")  
+  ],  
+  labels.column = 4,  
+  side = "outside"  
+)  
+   
+title(  
+  "Chromosomal Distribution of Downregulated DEGs"  
+)  
+   
+dev.off()  
+   
+circos.clear()  
+```  
